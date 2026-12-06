@@ -26,7 +26,7 @@ TOKEN = "8209179518:AAGSpIUPyX_xkuIoRk9JO_rQ5cIKTNcdavE"
 ADMIN_CHAT_ID = -1004357922455
 
 MESSAGE_REWARD = 2
-REWARD_COOLDOWN = 10
+REWARD_COOLDOWN = 60
 MILESTONE_MESSAGES = 100
 MILESTONE_REWARD = 20
 FARM_MIN, FARM_MAX = 2, 100
@@ -40,14 +40,14 @@ SHOP = {
              "Смена вашей текущей роли в чате на другую."),
     "pin": ("📌 Закреп сообщения", "Закреп сообщения", 550,
             "Админы закрепят ваше сообщение в чате."),
-    "varn": ("⛔️ Снятие варна", "Снятие варна", 1000,
+    "varn": ("⛔️ Снятие варна", "Снятие варна", 3000,
              "Админы снимут с вас одно предупреждение (варн)."),
     "tag": ("🏷 Свой тег/префикс", "Кастомный тег", 1500,
             "Собственный тег или префикс рядом с вашим именем в чате."),
     "rest": ("🛡 Одноразовый рест", "Одноразовый рест", 1750,
              "Один раз на этой неделе защитит вас от чистки: вы не получите ни варн, ни бан."),
     "vip": ("💎 VIP-роль", "VIP статус", 3000,
-            "Статус VIP в чате: особая роль и отметка рядом с вашим именем. Привилегии могут меняться."),
+            "Статус VIP в чате: особая роль и отметка рядом с вашим именем. При��илегии могут меняться."),
     "art": ("🖌 Арт от Ториэль", "Арт от Ториэль", 10000,
             "Покупая это, Тори нарисует вашу роль."),
 }
@@ -527,7 +527,7 @@ async def menu(callback: CallbackQuery):
             "ℹ️ <b>Информация</b>\n\n"
             "🍬 Ириски — внутренняя валюта сообщества.\n\n"
             f"• За сообщения в чате начисляется по {MESSAGE_REWARD} ирисок "
-            f"(не чаще раза в {REWARD_COOLDOWN} сек.).\n"
+            f"(не чаще раза в 60 сек.).\n"
             f"• Команда <b>ферма</b> раз в 24 часа даёт от {FARM_MIN} до {FARM_MAX} ирисок.\n"
             f"• За каждые {MILESTONE_MESSAGES} сообщений бот сам начисляет {MILESTONE_REWARD} ирисок.\n"
             "• Ириски можно потратить в магазине.\n\n"
@@ -588,7 +588,7 @@ async def buy(callback: CallbackQuery):
     ).lastrowid
     db.commit()
 
-    markup = InlineKeyboardMarkup(inline_keyboard=[[
+    markup = InlineKeyboardMarkup(inline_keyboard=[[ 
         InlineKeyboardButton(text="✅ Выполнено", callback_data=f"ord:done:{order_id}"),
         InlineKeyboardButton(text="❌ Отклонить (возврат)", callback_data=f"ord:cancel:{order_id}"),
     ]])
