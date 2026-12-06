@@ -22,7 +22,7 @@ from aiogram.types import (
 
 
 # Configure BOT_TOKEN as an environment variable; never commit bot credentials.
-TOKEN = os.environ["BOT_TOKEN"]
+TOKEN = os.environ["8209179518:AAGSpIUPyX_xkuIoRk9JO_rQ5cIKTNcdavE"]
 ADMIN_CHAT_ID = -1004357922455
 
 MESSAGE_REWARD = 2
