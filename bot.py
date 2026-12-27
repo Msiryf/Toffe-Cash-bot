@@ -4,6 +4,7 @@ import logging
 import os
 import random
 import sqlite3
+import tempfile
 import time
 
 from aiogram import Bot, Dispatcher, F
@@ -17,6 +18,7 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     InlineKeyboardButton,
     BotCommand,
+    FSInputFile,
     User,
 )
 
@@ -31,6 +33,9 @@ MILESTONE_REWARD = 50
 FARM_MIN, FARM_MAX = 2, 200
 FARM_COOLDOWN = 4 * 60 * 60
 MAX_COINS = 2**63 - 1
+BACKUP_EVERY = 6 * 60 * 60
+BACKUPS_KEEP = 40
+TELEGRAM_BACKUP_EVERY = 24 * 60 * 60
 
 SHOP = {
     "prize": ("🎨 Любая награда", "Любая награда", 100,
@@ -59,49 +64,126 @@ bot = Bot(token=TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
 
 
-db = sqlite3.connect("economy.db")
+DB_PATH = os.getenv("DB_PATH") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "economy.db")
+if not os.path.exists(DB_PATH) and os.path.exists("economy.db"):
+    DB_PATH = os.path.abspath("economy.db")
+BACKUP_DIR = os.path.join(os.path.dirname(DB_PATH), "backups")
+
+db = sqlite3.connect(DB_PATH)
 db.row_factory = sqlite3.Row
 
-db.execute("""
-CREATE TABLE IF NOT EXISTS users (
-    user_id INTEGER,
-    chat_id INTEGER,
-    username TEXT,
-    full_name TEXT,
-    coins INTEGER DEFAULT 0,
-    messages INTEGER DEFAULT 0,
-    last_farm INTEGER DEFAULT 0,
-    nick TEXT,
-    PRIMARY KEY (user_id, chat_id)
-)
-""")
-db.execute("""
-CREATE TABLE IF NOT EXISTS top_excluded (
-    user_id INTEGER PRIMARY KEY
-)
-""")
-db.execute("""
-CREATE TABLE IF NOT EXISTS purchases (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER,
-    chat_id INTEGER,
-    item TEXT,
-    price INTEGER,
-    status TEXT DEFAULT 'pending',
-    created INTEGER
-)
-""")
+def ensure_schema() -> None:
+    db.execute("""
+    CREATE TABLE IF NOT EXISTS users (
+        user_id INTEGER,
+        chat_id INTEGER,
+        username TEXT,
+        full_name TEXT,
+        coins INTEGER DEFAULT 0,
+        messages INTEGER DEFAULT 0,
+        last_farm INTEGER DEFAULT 0,
+        nick TEXT,
+        PRIMARY KEY (user_id, chat_id)
+    )
+    """)
+    db.execute("""
+    CREATE TABLE IF NOT EXISTS top_excluded (
+        user_id INTEGER PRIMARY KEY
+    )
+    """)
+    db.execute("""
+    CREATE TABLE IF NOT EXISTS purchases (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER,
+        chat_id INTEGER,
+        item TEXT,
+        price INTEGER,
+        status TEXT DEFAULT 'pending',
+        created INTEGER
+    )
+    """)
 
-_columns = {row["name"] for row in db.execute("PRAGMA table_info(users)")}
-if "full_name" not in _columns:
-    db.execute("ALTER TABLE users ADD COLUMN full_name TEXT")
-if "last_farm" not in _columns:
-    db.execute("ALTER TABLE users ADD COLUMN last_farm INTEGER DEFAULT 0")
-if "nick" not in _columns:
-    db.execute("ALTER TABLE users ADD COLUMN nick TEXT")
-db.commit()
+    _columns = {row["name"] for row in db.execute("PRAGMA table_info(users)")}
+    if "full_name" not in _columns:
+        db.execute("ALTER TABLE users ADD COLUMN full_name TEXT")
+    if "last_farm" not in _columns:
+        db.execute("ALTER TABLE users ADD COLUMN last_farm INTEGER DEFAULT 0")
+    if "nick" not in _columns:
+        db.execute("ALTER TABLE users ADD COLUMN nick TEXT")
+    db.commit()
+
+
+ensure_schema()
 
 last_reward: dict[tuple[int, int], float] = {}
+backup_state = {"sent": 0.0}
+
+
+def count_users(connection: sqlite3.Connection) -> int:
+    return connection.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+
+
+def list_backups() -> list[str]:
+    if not os.path.isdir(BACKUP_DIR):
+        return []
+    return sorted(f for f in os.listdir(BACKUP_DIR) if f.startswith("economy_") and f.endswith(".db"))
+
+
+def make_backup() -> str | None:
+    if count_users(db) == 0:
+        return None
+    os.makedirs(BACKUP_DIR, exist_ok=True)
+    path = os.path.join(BACKUP_DIR, time.strftime("economy_%Y-%m-%d_%H-%M-%S.db"))
+    target = sqlite3.connect(path)
+    try:
+        db.backup(target)
+    finally:
+        target.close()
+    for old in list_backups()[:-BACKUPS_KEEP]:
+        os.remove(os.path.join(BACKUP_DIR, old))
+    return path
+
+
+def validate_backup(path: str) -> int:
+    connection = sqlite3.connect(path)
+    try:
+        if connection.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
+            raise ValueError("файл повреждён")
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(users)")}
+        if not {"user_id", "chat_id", "coins", "messages"} <= columns:
+            raise ValueError("это не файл базы ирисок")
+        return count_users(connection)
+    finally:
+        connection.close()
+
+
+def restore_database(data: bytes) -> int:
+    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
+        tmp.write(data)
+        tmp_path = tmp.name
+    try:
+        users = validate_backup(tmp_path)
+        make_backup()
+        source = sqlite3.connect(tmp_path)
+        try:
+            source.backup(db)
+        finally:
+            source.close()
+        ensure_schema()
+        return users
+    finally:
+        os.remove(tmp_path)
+
+
+def backup_users(path: str) -> int:
+    try:
+        connection = sqlite3.connect(path)
+        try:
+            return count_users(connection)
+        finally:
+            connection.close()
+    except sqlite3.Error:
+        return 0
 
 
 def get_user(user: User, chat_id: int) -> sqlite3.Row:
@@ -424,7 +506,8 @@ HELP_TEXT = (
     "• <b>сбросить ферму</b>\n"
     "• <b>сбросить ник</b>\n"
     "• <b>исключить из топа</b> / <b>вернуть в топ</b>\n"
-    "• <b>удалить из базы</b>"
+    "• <b>удалить из базы</b>\n"
+    "• <b>восстановить базу</b> — только в админ-чате, ответом на файл копии"
 )
 
 NEED_REPLY = "ℹ️ Ответьте этой командой на сообщение пользователя (не бота)."
@@ -924,6 +1007,30 @@ async def return_to_top(message: Message, caption: str):
         f"🛠 {admin_name(message)} вернул в топ: {display_name(target)}", caption))
 
 
+@dp.message(Cmd("восстановить базу"))
+async def restore_db(message: Message):
+    if message.chat.id != ADMIN_CHAT_ID or not await is_admin(message):
+        return
+    reply = message.reply_to_message
+    document = reply.document if reply else None
+    if document is None:
+        await message.answer("ℹ️ Ответьте этой командой на сообщение с файлом копии базы (.db).")
+        return
+    if document.file_size and document.file_size > 20 * 1024 * 1024:
+        await message.answer("❌ Файл слишком большой для восстановления.")
+        return
+    try:
+        buffer = await bot.download(document)
+        users = restore_database(buffer.read())
+    except (ValueError, sqlite3.Error) as error:
+        await message.answer(f"❌ Не удалось восстановить базу: {html.escape(str(error))}.")
+        return
+    await message.answer(
+        f"✅ База восстановлена: участников {users}.\n"
+        "Перед этим текущая база была сохранена в папку backups."
+    )
+
+
 @dp.message(F.text)
 async def earn_on_messages(message: Message):
     if message.chat.type not in ("group", "supergroup"):
@@ -961,10 +1068,68 @@ async def earn_on_messages(message: Message):
         )
 
 
+async def send_db_copy(reason: str, path: str | None = None) -> None:
+    try:
+        path = path or make_backup()
+        if not path:
+            return
+        await bot.send_document(
+            ADMIN_CHAT_ID,
+            FSInputFile(path),
+            caption=(
+                f"💾 Копия базы ({reason}): участников {backup_users(path)}, {time.strftime('%d.%m.%Y %H:%M')}.\n"
+                "Чтобы восстановить, ответьте на этот файл командой «восстановить базу»."
+            ),
+        )
+        backup_state["sent"] = time.time()
+    except Exception as error:
+        logging.warning("Не удалось отправить копию базы: %s", error)
+
+
+async def startup_check():
+    users_now = count_users(db)
+    print(f"База данных: {DB_PATH} (участников: {users_now})")
+    if users_now == 0:
+        backups = list_backups()
+        text = "⚠️ <b>Бот запущен с пустой базой.</b>\n"
+        if backups:
+            latest = os.path.join(BACKUP_DIR, backups[-1])
+            text += (
+                f"Последняя локальная копия: <code>{html.escape(latest)}</code> "
+                f"(участников: {backup_users(latest)}).\n"
+            )
+        text += (
+            "Если это не новая установка и ириски пропали: найдите в этом чате последнюю копию базы "
+            "(файл .db) и ответьте на неё командой <b>восстановить базу</b>."
+        )
+        logging.warning(text)
+        await admin_log(text)
+    else:
+        await send_db_copy("запуск бота")
+
+
+async def backup_loop():
+    while True:
+        await asyncio.sleep(BACKUP_EVERY)
+        try:
+            path = make_backup()
+            if path and time.time() - backup_state["sent"] >= TELEGRAM_BACKUP_EVERY:
+                await send_db_copy("по расписанию", path)
+        except Exception as error:
+            logging.warning("Не удалось сделать резервную копию: %s", error)
+
+
 async def main():
     await bot.delete_my_commands()
+    await startup_check()
+    backup_task = asyncio.create_task(backup_loop())
     print("Бот запущен!")
-    await dp.start_polling(bot)
+    try:
+        await dp.start_polling(bot, close_bot_session=False)
+    finally:
+        backup_task.cancel()
+        await send_db_copy("остановка бота")
+        await bot.session.close()
 
 
 if __name__ == "__main__":
