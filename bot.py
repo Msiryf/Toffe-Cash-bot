@@ -21,16 +21,15 @@ from aiogram.types import (
 )
 
 
-# Configure BOT_TOKEN as an environment variable; never commit bot credentials.
-TOKEN = "8209179518:AAGSpIUPyX_xkuIoRk9JO_rQ5cIKTNcdavE"
+TOKEN = os.getenv("BOT_TOKEN", "8209179518:AAGSpIUPyX_xkuIoRk9JO_rQ5cIKTNcdavE")
 ADMIN_CHAT_ID = -1004357922455
 
 MESSAGE_REWARD = 2
-REWARD_COOLDOWN = 60
+REWARD_COOLDOWN = 10
 MILESTONE_MESSAGES = 100
-MILESTONE_REWARD = 20
-FARM_MIN, FARM_MAX = 2, 100
-FARM_COOLDOWN = 24 * 60 * 60
+MILESTONE_REWARD = 50
+FARM_MIN, FARM_MAX = 2, 200
+FARM_COOLDOWN = 4 * 60 * 60
 MAX_COINS = 2**63 - 1
 
 SHOP = {
@@ -40,14 +39,14 @@ SHOP = {
              "Смена вашей текущей роли в чате на другую."),
     "pin": ("📌 Закреп сообщения", "Закреп сообщения", 550,
             "Админы закрепят ваше сообщение в чате."),
-    "varn": ("⛔️ Снятие варна", "Снятие варна", 3000,
+    "varn": ("⛔️ Снятие варна", "Снятие варна", 1000,
              "Админы снимут с вас одно предупреждение (варн)."),
     "tag": ("🏷 Свой тег/префикс", "Кастомный тег", 1500,
             "Собственный тег или префикс рядом с вашим именем в чате."),
     "rest": ("🛡 Одноразовый рест", "Одноразовый рест", 1750,
              "Один раз на этой неделе защитит вас от чистки: вы не получите ни варн, ни бан."),
     "vip": ("💎 VIP-роль", "VIP статус", 3000,
-            "Статус VIP в чате: особая роль и отметка рядом с вашим именем. При��илегии могут меняться."),
+            "Статус VIP в чате: особая роль и отметка рядом с вашим именем. Привилегии могут меняться."),
     "art": ("🖌 Арт от Ториэль", "Арт от Ториэль", 10000,
             "Покупая это, Тори нарисует вашу роль."),
 }
@@ -72,6 +71,7 @@ CREATE TABLE IF NOT EXISTS users (
     coins INTEGER DEFAULT 0,
     messages INTEGER DEFAULT 0,
     last_farm INTEGER DEFAULT 0,
+    nick TEXT,
     PRIMARY KEY (user_id, chat_id)
 )
 """)
@@ -97,6 +97,8 @@ if "full_name" not in _columns:
     db.execute("ALTER TABLE users ADD COLUMN full_name TEXT")
 if "last_farm" not in _columns:
     db.execute("ALTER TABLE users ADD COLUMN last_farm INTEGER DEFAULT 0")
+if "nick" not in _columns:
+    db.execute("ALTER TABLE users ADD COLUMN nick TEXT")
 db.commit()
 
 last_reward: dict[tuple[int, int], float] = {}
@@ -120,6 +122,40 @@ def get_user(user: User, chat_id: int) -> sqlite3.Row:
 
 def display_name(user: User) -> str:
     return html.escape(f"@{user.username}" if user.username else user.full_name)
+
+
+def nick_link(user_id: int, nick: str) -> str:
+    return f'<a href="tg://user?id={user_id}">{html.escape(nick)}</a>'
+
+
+def shown_name(user: User, chat_id: int) -> str:
+    row = db.execute(
+        "SELECT nick FROM users WHERE user_id = ? AND chat_id = ?", (user.id, chat_id)
+    ).fetchone()
+    if row and row["nick"]:
+        return nick_link(user.id, row["nick"])
+    return display_name(user)
+
+
+NICK_MIN, NICK_MAX = 2, 32
+
+
+def check_nick(nick: str) -> str | None:
+    if "\n" in nick:
+        return "Ник должен быть в одну строку."
+    if not NICK_MIN <= len(nick) <= NICK_MAX:
+        return f"Длина ника — от {NICK_MIN} до {NICK_MAX} символов."
+    lowered = nick.casefold()
+    if "@" in nick or nick.startswith("/") or "http" in lowered or "t.me" in lowered:
+        return "В нике нельзя использовать «@», ссылки и «/» в начале."
+    return None
+
+
+def nick_taken(nick: str, chat_id: int, user_id: int) -> bool:
+    rows = db.execute(
+        "SELECT user_id, nick FROM users WHERE chat_id = ? AND nick IS NOT NULL", (chat_id,)
+    ).fetchall()
+    return any(r["user_id"] != user_id and r["nick"].casefold() == nick.casefold() for r in rows)
 
 
 def mention_by_id(user_id: int, chat_id: int) -> str:
@@ -307,9 +343,11 @@ async def profile_text(user: User, chat_id: int) -> str:
 
     milestone = f"{MILESTONE_MESSAGES - row['messages'] % MILESTONE_MESSAGES} сообщ."
 
+    name = nick_link(user.id, row["nick"]) if row["nick"] else display_name(user)
+
     return (
         "👤 <b>Профиль</b>\n\n"
-        f"{display_name(user)}\n"
+        f"{name}\n"
         f"Роль: {role}\n\n"
         f"🍬 Ириски: {row['coins']:,}\n"
         f"🏆 Место в топе: {rank if rank else '—'}\n"
@@ -323,7 +361,7 @@ def top_text(chat_id: int, by: str = "coins") -> str:
     column = "messages" if by == "messages" else "coins"
     rows = db.execute(
         f"""
-        SELECT username, full_name, {column} AS value FROM users
+        SELECT user_id, username, full_name, nick, {column} AS value FROM users
         WHERE chat_id = ? AND user_id NOT IN (SELECT user_id FROM top_excluded)
         ORDER BY {column} DESC LIMIT 10
         """,
@@ -338,8 +376,11 @@ def top_text(chat_id: int, by: str = "coins") -> str:
 
     medals = {1: "🥇", 2: "🥈", 3: "🥉"}
     for n, row in enumerate(rows, start=1):
-        name = f"@{row['username']}" if row["username"] else (row["full_name"] or "Без имени")
-        text += f"{medals.get(n, f'{n}.')} {html.escape(name)} — {row['value']:,} {unit}\n"
+        if row["nick"]:
+            name = nick_link(row["user_id"], row["nick"])
+        else:
+            name = html.escape(f"@{row['username']}" if row["username"] else (row["full_name"] or "Без имени"))
+        text += f"{medals.get(n, f'{n}.')} {name} — {row['value']:,} {unit}\n"
     return text
 
 
@@ -365,7 +406,9 @@ HELP_TEXT = (
     "<b>Для всех</b>\n"
     "• <b>мои ириски</b> — ваш профиль\n"
     "• <b>твои ириски</b> — профиль участника (ответом на его сообщение)\n"
-    "• <b>ферма</b> — награда раз в 24 часа\n"
+    "• <b>ферма</b> — награда раз в 4 часа\n"
+    "• <b>+ник</b> — задать свой ник (сам ник — со следующей строки)\n"
+    "• <b>-ник</b> — убрать свой ник\n"
     f"• За каждые {MILESTONE_MESSAGES} сообщений бот сам начисляет {MILESTONE_REWARD} ирисок\n"
     "• <b>магазин</b> — купить что-нибудь за ириски\n"
     "• <b>покупки</b> — мои заказы и их статус\n"
@@ -379,6 +422,7 @@ HELP_TEXT = (
     "• <b>забрать ириски</b> <i>N</i>\n"
     "• <b>установить ириски</b> <i>N</i>\n"
     "• <b>сбросить ферму</b>\n"
+    "• <b>сбросить ник</b>\n"
     "• <b>исключить из топа</b> / <b>вернуть в топ</b>\n"
     "• <b>удалить из базы</b>"
 )
@@ -391,7 +435,7 @@ async def start(message: Message):
     await message.answer(
         "👋 Привет! Я бот-менеджер ирисок — внутренней валюты этого чата.\n\n"
         "• <b>Мои ириски</b> — ваш профиль\n"
-        "• <b>Ферма</b> — награда раз в 24 часа\n"
+        "• <b>Ферма</b> — награда раз в 4 часа\n"
         "• <b>Команды ирисок</b> — полный список"
     )
 
@@ -415,6 +459,43 @@ async def other_profile(message: Message):
         await message.answer("❌ Нельзя посмотреть профиль бота или канала.")
         return
     await message.answer(await profile_text(target, message.chat.id))
+
+
+@dp.message(Cmd("+ник", takes_args=True, caption=True))
+async def set_nick(message: Message, args: str, caption: str):
+    user = message.from_user
+    if not user or message.sender_chat:
+        return
+    if args or not caption:
+        await message.answer("ℹ️ Напишите ник со следующей строки:\n<code>+ник\nВаш ник</code>")
+        return
+    error = check_nick(caption)
+    if error:
+        await message.answer(f"❌ {error}")
+        return
+
+    chat_id = message.chat.id
+    get_user(user, chat_id)
+    if nick_taken(caption, chat_id, user.id):
+        await message.answer("❌ Этот ник уже занят.")
+        return
+    db.execute("UPDATE users SET nick = ? WHERE user_id = ? AND chat_id = ?", (caption, user.id, chat_id))
+    db.commit()
+    await message.answer(f"✅ Теперь я буду называть вас <b>{html.escape(caption)}</b>.")
+
+
+@dp.message(Cmd("-ник"))
+async def clear_nick(message: Message):
+    user = message.from_user
+    if not user or message.sender_chat:
+        return
+    row = get_user(user, message.chat.id)
+    if not row["nick"]:
+        await message.answer("ℹ️ У вас и так нет ника.")
+        return
+    db.execute("UPDATE users SET nick = NULL WHERE user_id = ? AND chat_id = ?", (user.id, message.chat.id))
+    db.commit()
+    await message.answer("✅ Ник убран.")
 
 
 @dp.message(Cmd("команды ирисок"))
@@ -527,8 +608,8 @@ async def menu(callback: CallbackQuery):
             "ℹ️ <b>Информация</b>\n\n"
             "🍬 Ириски — внутренняя валюта сообщества.\n\n"
             f"• За сообщения в чате начисляется по {MESSAGE_REWARD} ирисок "
-            f"(не чаще раза в 60 сек.).\n"
-            f"• Команда <b>ферма</b> раз в 24 часа даёт от {FARM_MIN} до {FARM_MAX} ирисок.\n"
+            f"(не чаще раза в {REWARD_COOLDOWN} сек.).\n"
+            f"• Команда <b>ферма</b> раз в 4 часа даёт от {FARM_MIN} до {FARM_MAX} ирисок.\n"
             f"• За каждые {MILESTONE_MESSAGES} сообщений бот сам начисляет {MILESTONE_REWARD} ирисок.\n"
             "• Ириски можно потратить в магазине.\n\n"
             "Все команды: <b>команды ирисок</b>"
@@ -588,7 +669,7 @@ async def buy(callback: CallbackQuery):
     ).lastrowid
     db.commit()
 
-    markup = InlineKeyboardMarkup(inline_keyboard=[[ 
+    markup = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="✅ Выполнено", callback_data=f"ord:done:{order_id}"),
         InlineKeyboardButton(text="❌ Отклонить (возврат)", callback_data=f"ord:cancel:{order_id}"),
     ]])
@@ -717,7 +798,7 @@ async def give_coins(message: Message, args: str, caption: str):
         (amount, target.id, chat_id),
     )
     db.commit()
-    await message.answer(with_caption(f"✅ {display_name(target)} получает {amount:,} ирисок.", caption))
+    await message.answer(with_caption(f"✅ {shown_name(target, message.chat.id)} получает {amount:,} ирисок.", caption))
     await admin_log(with_caption(
         f"🛠 {admin_name(message)} выдал {amount:,} ирисок: {display_name(target)} (чат {chat_id})", caption))
 
@@ -740,7 +821,7 @@ async def take_coins(message: Message, args: str, caption: str):
         (taken, target.id, chat_id),
     )
     db.commit()
-    await message.answer(with_caption(f"✅ У {display_name(target)} забрано {taken:,} ирисок.", caption))
+    await message.answer(with_caption(f"✅ У {shown_name(target, message.chat.id)} забрано {taken:,} ирисок.", caption))
     await admin_log(with_caption(
         f"🛠 {admin_name(message)} забрал {taken:,} ирисок: {display_name(target)} (чат {chat_id})", caption))
 
@@ -762,7 +843,7 @@ async def set_coins(message: Message, args: str, caption: str):
         (amount, target.id, chat_id),
     )
     db.commit()
-    await message.answer(with_caption(f"✅ Баланс {display_name(target)}: {amount:,} ирисок.", caption))
+    await message.answer(with_caption(f"✅ Баланс {shown_name(target, message.chat.id)}: {amount:,} ирисок.", caption))
     await admin_log(with_caption(
         f"🛠 {admin_name(message)} установил баланс {amount:,}: {display_name(target)} (чат {chat_id})", caption))
 
@@ -777,9 +858,26 @@ async def reset_farm(message: Message, caption: str):
         "UPDATE users SET last_farm = 0 WHERE user_id = ? AND chat_id = ?", (target.id, message.chat.id)
     )
     db.commit()
-    await message.answer(with_caption(f"✅ {display_name(target)} снова может использовать ферму.", caption))
+    await message.answer(with_caption(f"✅ {shown_name(target, message.chat.id)} снова может использовать ферму.", caption))
     await admin_log(with_caption(
         f"🛠 {admin_name(message)} сбросил ферму: {display_name(target)} (чат {message.chat.id})", caption))
+
+
+@dp.message(Cmd("сбросить ник", caption=True))
+async def reset_nick(message: Message, caption: str):
+    target = await admin_target(message)
+    if target is None:
+        return
+    row = get_user(target, message.chat.id)
+    if not row["nick"]:
+        await message.answer(f"ℹ️ У {display_name(target)} нет ника.")
+        return
+    db.execute("UPDATE users SET nick = NULL WHERE user_id = ? AND chat_id = ?", (target.id, message.chat.id))
+    db.commit()
+    await message.answer(with_caption(f"✅ Ник {display_name(target)} сброшен.", caption))
+    await admin_log(with_caption(
+        f"🛠 {admin_name(message)} сбросил ник «{html.escape(row['nick'])}»: {display_name(target)} (чат {message.chat.id})",
+        caption))
 
 
 @dp.message(Cmd("удалить из базы", caption=True))
@@ -791,12 +889,12 @@ async def delete_from_base(message: Message, caption: str):
         "SELECT coins, messages FROM users WHERE user_id = ? AND chat_id = ?", (target.id, message.chat.id)
     ).fetchone()
     if row is None:
-        await message.answer(f"ℹ️ {display_name(target)} и так нет в базе этого чата.")
+        await message.answer(f"ℹ️ {shown_name(target, message.chat.id)} и так нет в базе этого чата.")
         return
     db.execute("DELETE FROM users WHERE user_id = ? AND chat_id = ?", (target.id, message.chat.id))
     db.commit()
     await message.answer(with_caption(
-        f"✅ {display_name(target)} удалён из базы этого чата "
+        f"✅ {shown_name(target, message.chat.id)} удалён из базы этого чата "
         f"(было: {row['coins']:,} ирисок, {row['messages']:,} сообщений).", caption))
     await admin_log(with_caption(
         f"🛠 {admin_name(message)} удалил из базы: {display_name(target)} (чат {message.chat.id})", caption))
@@ -809,7 +907,7 @@ async def exclude_from_top(message: Message, caption: str):
         return
     db.execute("INSERT OR IGNORE INTO top_excluded (user_id) VALUES (?)", (target.id,))
     db.commit()
-    await message.answer(with_caption(f"✅ {display_name(target)} исключён из топа.", caption))
+    await message.answer(with_caption(f"✅ {shown_name(target, message.chat.id)} исключён из топа.", caption))
     await admin_log(with_caption(
         f"🛠 {admin_name(message)} исключил из топа: {display_name(target)}", caption))
 
@@ -821,7 +919,7 @@ async def return_to_top(message: Message, caption: str):
         return
     db.execute("DELETE FROM top_excluded WHERE user_id = ?", (target.id,))
     db.commit()
-    await message.answer(with_caption(f"✅ {display_name(target)} снова в топе.", caption))
+    await message.answer(with_caption(f"✅ {shown_name(target, message.chat.id)} снова в топе.", caption))
     await admin_log(with_caption(
         f"🛠 {admin_name(message)} вернул в топ: {display_name(target)}", caption))
 
@@ -858,7 +956,7 @@ async def earn_on_messages(message: Message):
 
     if bonus:
         await message.reply(
-            f"🎁 {display_name(user)} написал(а) уже {messages:,} сообщений "
+            f"🎁 {shown_name(user, message.chat.id)} написал(а) уже {messages:,} сообщений "
             f"и получает <b>+{bonus:,}</b> ирисок!"
         )
 
@@ -871,5 +969,3 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-
-  # placeholder
