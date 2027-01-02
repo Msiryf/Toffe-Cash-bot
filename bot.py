@@ -3,8 +3,8 @@ import html
 import logging
 import os
 import random
+import shutil
 import sqlite3
-import tempfile
 import time
 
 from aiogram import Bot, Dispatcher, F
@@ -18,7 +18,6 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     InlineKeyboardButton,
     BotCommand,
-    FSInputFile,
     User,
 )
 
@@ -35,7 +34,9 @@ FARM_COOLDOWN = 4 * 60 * 60
 MAX_COINS = 2**63 - 1
 BACKUP_EVERY = 6 * 60 * 60
 BACKUPS_KEEP = 40
-TELEGRAM_BACKUP_EVERY = 24 * 60 * 60
+AUTO_RESTORE = True
+TOP_PAGE_SIZE = 40
+MEMBER_CACHE_TTL = 30 * 60
 
 SHOP = {
     "prize": ("🎨 Любая награда", "Любая награда", 100,
@@ -64,9 +65,28 @@ bot = Bot(token=TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
 dp = Dispatcher()
 
 
-DB_PATH = os.getenv("DB_PATH") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "economy.db")
-if not os.path.exists(DB_PATH) and os.path.exists("economy.db"):
-    DB_PATH = os.path.abspath("economy.db")
+def pick_data_dir() -> str:
+    folder = os.path.join(os.path.expanduser("~"), ".iriski_bot")
+    try:
+        os.makedirs(folder, exist_ok=True)
+        probe = os.path.join(folder, ".write_test")
+        with open(probe, "w"):
+            pass
+        os.remove(probe)
+        return folder
+    except OSError:
+        return os.path.dirname(os.path.abspath(__file__))
+
+
+DB_PATH = os.getenv("DB_PATH") or os.path.join(pick_data_dir(), "economy.db")
+if not os.path.exists(DB_PATH):
+    for legacy in (
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "economy.db"),
+        os.path.abspath("economy.db"),
+    ):
+        if os.path.exists(legacy):
+            shutil.copy2(legacy, DB_PATH)
+            break
 BACKUP_DIR = os.path.join(os.path.dirname(DB_PATH), "backups")
 
 db = sqlite3.connect(DB_PATH)
@@ -116,7 +136,6 @@ def ensure_schema() -> None:
 ensure_schema()
 
 last_reward: dict[tuple[int, int], float] = {}
-backup_state = {"sent": 0.0}
 
 
 def count_users(connection: sqlite3.Connection) -> int:
@@ -144,35 +163,17 @@ def make_backup() -> str | None:
     return path
 
 
-def validate_backup(path: str) -> int:
-    connection = sqlite3.connect(path)
+def restore_from(path: str) -> int:
+    users = backup_users(path)
+    if users == 0:
+        return 0
+    source = sqlite3.connect(path)
     try:
-        if connection.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-            raise ValueError("файл повреждён")
-        columns = {row[1] for row in connection.execute("PRAGMA table_info(users)")}
-        if not {"user_id", "chat_id", "coins", "messages"} <= columns:
-            raise ValueError("это не файл базы ирисок")
-        return count_users(connection)
+        source.backup(db)
     finally:
-        connection.close()
-
-
-def restore_database(data: bytes) -> int:
-    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tmp:
-        tmp.write(data)
-        tmp_path = tmp.name
-    try:
-        users = validate_backup(tmp_path)
-        make_backup()
-        source = sqlite3.connect(tmp_path)
-        try:
-            source.backup(db)
-        finally:
-            source.close()
-        ensure_schema()
-        return users
-    finally:
-        os.remove(tmp_path)
+        source.close()
+    ensure_schema()
+    return users
 
 
 def backup_users(path: str) -> int:
@@ -352,15 +353,50 @@ async def safe_edit(callback: CallbackQuery, text: str, markup: InlineKeyboardMa
             raise
 
 
-def top_rank(user_id: int, chat_id: int, coins: int) -> int | None:
+member_cache: dict[tuple[int, int], tuple[float, bool]] = {}
+
+
+async def is_active_member(chat_id: int, user_id: int) -> bool:
+    if chat_id > 0:
+        return True
+    cached = member_cache.get((chat_id, user_id))
+    if cached and time.time() - cached[0] < MEMBER_CACHE_TTL:
+        return cached[1]
+    try:
+        member = await bot.get_chat_member(chat_id, user_id)
+    except TelegramBadRequest:
+        active = False
+    except Exception:
+        return True
+    else:
+        active = not member.user.is_bot and (
+            member.status in ("creator", "administrator", "member")
+            or (member.status == "restricted" and member.is_member)
+        )
+    member_cache[(chat_id, user_id)] = (time.time(), active)
+    return active
+
+
+async def filter_members(chat_id: int, rows: list) -> list:
+    gate = asyncio.Semaphore(15)
+
+    async def check(row) -> bool:
+        async with gate:
+            return await is_active_member(chat_id, row["user_id"])
+
+    flags = await asyncio.gather(*(check(row) for row in rows))
+    return [row for row, active in zip(rows, flags) if active]
+
+
+async def top_rank(user_id: int, chat_id: int, coins: int) -> int | None:
     if db.execute("SELECT 1 FROM top_excluded WHERE user_id = ?", (user_id,)).fetchone():
         return None
-    row = db.execute(
-        "SELECT COUNT(*) AS c FROM users WHERE chat_id = ? AND coins > ? "
+    ahead = db.execute(
+        "SELECT user_id FROM users WHERE chat_id = ? AND coins > ? "
         "AND user_id NOT IN (SELECT user_id FROM top_excluded)",
         (chat_id, coins),
-    ).fetchone()
-    return row["c"] + 1
+    ).fetchall()
+    return len(await filter_members(chat_id, ahead)) + 1
 
 
 def main_keyboard(uid: int) -> InlineKeyboardMarkup:
@@ -418,7 +454,7 @@ def item_keyboard(key: str, uid: int) -> InlineKeyboardMarkup:
 async def profile_text(user: User, chat_id: int) -> str:
     row = get_user(user, chat_id)
     role = await get_role(user.id, chat_id)
-    rank = top_rank(user.id, chat_id, row["coins"])
+    rank = await top_rank(user.id, chat_id, row["coins"])
 
     left = (row["last_farm"] or 0) + FARM_COOLDOWN - int(time.time())
     farm = "доступна ✅" if left <= 0 else f"через {fmt_left(left)}"
@@ -439,31 +475,57 @@ async def profile_text(user: User, chat_id: int) -> str:
     )
 
 
-def top_text(chat_id: int, by: str = "coins") -> str:
+async def top_entries(chat_id: int, by: str = "coins") -> list:
     column = "messages" if by == "messages" else "coins"
     rows = db.execute(
         f"""
         SELECT user_id, username, full_name, nick, {column} AS value FROM users
         WHERE chat_id = ? AND user_id NOT IN (SELECT user_id FROM top_excluded)
-        ORDER BY {column} DESC LIMIT 10
+        ORDER BY {column} DESC, user_id
         """,
         (chat_id,),
     ).fetchall()
+    return await filter_members(chat_id, rows)
+
+
+def top_keyboard(by: str, page: int, pages: int, uid: int, with_back: bool) -> InlineKeyboardMarkup | None:
+    rows = []
+    if pages > 1:
+        flag = int(with_back)
+        nav = []
+        if page > 1:
+            nav.append(InlineKeyboardButton(text="⬅️", callback_data=f"toppg:{by}:{page - 1}:{flag}:{uid}"))
+        nav.append(InlineKeyboardButton(text=f"{page}/{pages}", callback_data=f"toppg:{by}:{page}:{flag}:{uid}"))
+        if page < pages:
+            nav.append(InlineKeyboardButton(text="➡️", callback_data=f"toppg:{by}:{page + 1}:{flag}:{uid}"))
+        rows.append(nav)
+    if with_back:
+        rows.append([InlineKeyboardButton(text="⬅️ Назад", callback_data=f"menu:back:{uid}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+
+
+async def top_page(chat_id: int, by: str, page: int, uid: int, with_back: bool):
+    entries = await top_entries(chat_id, by)
+    pages = max(1, (len(entries) + TOP_PAGE_SIZE - 1) // TOP_PAGE_SIZE)
+    page = min(max(page, 1), pages)
+    start = (page - 1) * TOP_PAGE_SIZE
 
     title = "💬 <b>Топ по сообщениям</b>" if by == "messages" else "🏆 <b>Топ участников</b>"
     unit = "сообщ." if by == "messages" else "ирисок"
     text = f"{title}\n\n"
-    if not rows:
-        return text + "Пока здесь никого нет."
+    if not entries:
+        return text + "Пока здесь никого нет.", top_keyboard(by, 1, 1, uid, with_back)
 
     medals = {1: "🥇", 2: "🥈", 3: "🥉"}
-    for n, row in enumerate(rows, start=1):
+    for n, row in enumerate(entries[start:start + TOP_PAGE_SIZE], start=start + 1):
         if row["nick"]:
             name = nick_link(row["user_id"], row["nick"])
         else:
             name = html.escape(f"@{row['username']}" if row["username"] else (row["full_name"] or "Без имени"))
         text += f"{medals.get(n, f'{n}.')} {name} — {row['value']:,} {unit}\n"
-    return text
+    if pages > 1:
+        text += f"\nСтраница {page} из {pages} · участников: {len(entries)}"
+    return text, top_keyboard(by, page, pages, uid, with_back)
 
 
 STATUS_ICONS = {"pending": "⏳", "done": "✅", "cancelled": "❌"}
@@ -506,8 +568,7 @@ HELP_TEXT = (
     "• <b>сбросить ферму</b>\n"
     "• <b>сбросить ник</b>\n"
     "• <b>исключить из топа</b> / <b>вернуть в топ</b>\n"
-    "• <b>удалить из базы</b>\n"
-    "• <b>восстановить базу</b> — только в админ-чате, ответом на файл копии"
+    "• <b>удалить из базы</b>"
 )
 
 NEED_REPLY = "ℹ️ Ответьте этой командой на сообщение пользователя (не бота)."
@@ -588,12 +649,16 @@ async def help_cmd(message: Message):
 
 @dp.message(Cmd("топ ирисок"))
 async def top_cmd(message: Message):
-    await message.answer(top_text(message.chat.id))
+    uid = message.from_user.id if message.from_user else 0
+    text, markup = await top_page(message.chat.id, "coins", 1, uid, False)
+    await message.answer(text, reply_markup=markup)
 
 
 @dp.message(Cmd("топ сообщений"))
 async def top_messages_cmd(message: Message):
-    await message.answer(top_text(message.chat.id, by="messages"))
+    uid = message.from_user.id if message.from_user else 0
+    text, markup = await top_page(message.chat.id, "messages", 1, uid, False)
+    await message.answer(text, reply_markup=markup)
 
 
 @dp.message(Cmd("магазин"))
@@ -699,11 +764,27 @@ async def menu(callback: CallbackQuery):
         )
         await safe_edit(callback, text, back_keyboard(uid))
     elif action == "top":
-        await safe_edit(callback, top_text(chat_id), back_keyboard(uid))
+        text, markup = await top_page(chat_id, "coins", 1, uid, True)
+        await safe_edit(callback, text, markup)
     elif action == "back":
         text = await profile_text(callback.from_user, chat_id)
         await safe_edit(callback, text, main_keyboard(uid))
 
+    await callback.answer()
+
+
+@dp.callback_query(F.data.startswith("toppg:"))
+async def top_pages(callback: CallbackQuery):
+    parts = callback.data.split(":")
+    uid = owner_id(callback)
+    if uid is None or len(parts) != 5 or parts[1] not in ("coins", "messages") or not parts[2].isdigit():
+        await callback.answer()
+        return
+    if callback.from_user.id != uid:
+        await callback.answer("❌ Это не твоё меню!", show_alert=True)
+        return
+    text, markup = await top_page(callback.message.chat.id, parts[1], int(parts[2]), uid, parts[3] == "1")
+    await safe_edit(callback, text, markup)
     await callback.answer()
 
 
@@ -1007,30 +1088,6 @@ async def return_to_top(message: Message, caption: str):
         f"🛠 {admin_name(message)} вернул в топ: {display_name(target)}", caption))
 
 
-@dp.message(Cmd("восстановить базу"))
-async def restore_db(message: Message):
-    if message.chat.id != ADMIN_CHAT_ID or not await is_admin(message):
-        return
-    reply = message.reply_to_message
-    document = reply.document if reply else None
-    if document is None:
-        await message.answer("ℹ️ Ответьте этой командой на сообщение с файлом копии базы (.db).")
-        return
-    if document.file_size and document.file_size > 20 * 1024 * 1024:
-        await message.answer("❌ Файл слишком большой для восстановления.")
-        return
-    try:
-        buffer = await bot.download(document)
-        users = restore_database(buffer.read())
-    except (ValueError, sqlite3.Error) as error:
-        await message.answer(f"❌ Не удалось восстановить базу: {html.escape(str(error))}.")
-        return
-    await message.answer(
-        f"✅ База восстановлена: участников {users}.\n"
-        "Перед этим текущая база была сохранена в папку backups."
-    )
-
-
 @dp.message(F.text)
 async def earn_on_messages(message: Message):
     if message.chat.type not in ("group", "supergroup"):
@@ -1068,68 +1125,39 @@ async def earn_on_messages(message: Message):
         )
 
 
-async def send_db_copy(reason: str, path: str | None = None) -> None:
-    try:
-        path = path or make_backup()
-        if not path:
-            return
-        await bot.send_document(
-            ADMIN_CHAT_ID,
-            FSInputFile(path),
-            caption=(
-                f"💾 Копия базы ({reason}): участников {backup_users(path)}, {time.strftime('%d.%m.%Y %H:%M')}.\n"
-                "Чтобы восстановить, ответьте на этот файл командой «восстановить базу»."
-            ),
-        )
-        backup_state["sent"] = time.time()
-    except Exception as error:
-        logging.warning("Не удалось отправить копию базы: %s", error)
-
-
-async def startup_check():
+def startup_check() -> None:
     users_now = count_users(db)
     print(f"База данных: {DB_PATH} (участников: {users_now})")
-    if users_now == 0:
-        backups = list_backups()
-        text = "⚠️ <b>Бот запущен с пустой базой.</b>\n"
-        if backups:
-            latest = os.path.join(BACKUP_DIR, backups[-1])
-            text += (
-                f"Последняя локальная копия: <code>{html.escape(latest)}</code> "
-                f"(участников: {backup_users(latest)}).\n"
-            )
-        text += (
-            "Если это не новая установка и ириски пропали: найдите в этом чате последнюю копию базы "
-            "(файл .db) и ответьте на неё командой <b>восстановить базу</b>."
-        )
-        logging.warning(text)
-        await admin_log(text)
-    else:
-        await send_db_copy("запуск бота")
+    if users_now > 0:
+        make_backup()
+        return
+    if not AUTO_RESTORE:
+        return
+    for name in reversed(list_backups()):
+        users = restore_from(os.path.join(BACKUP_DIR, name))
+        if users > 0:
+            print(f"База была пуста — восстановлена из копии {name} (участников: {users})")
+            return
 
 
 async def backup_loop():
     while True:
         await asyncio.sleep(BACKUP_EVERY)
         try:
-            path = make_backup()
-            if path and time.time() - backup_state["sent"] >= TELEGRAM_BACKUP_EVERY:
-                await send_db_copy("по расписанию", path)
+            make_backup()
         except Exception as error:
             logging.warning("Не удалось сделать резервную копию: %s", error)
 
 
 async def main():
     await bot.delete_my_commands()
-    await startup_check()
+    startup_check()
     backup_task = asyncio.create_task(backup_loop())
     print("Бот запущен!")
     try:
-        await dp.start_polling(bot, close_bot_session=False)
+        await dp.start_polling(bot)
     finally:
         backup_task.cancel()
-        await send_db_copy("остановка бота")
-        await bot.session.close()
 
 
 if __name__ == "__main__":
